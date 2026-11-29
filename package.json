@@ -1,0 +1,15 @@
+{
+        "$schema": "https://json.schemastore.org/package.json",
+        "name": "stadvdb-external-ddb-web",
+        "version": "1.0.0",
+        "description": "Web Application for Homogeneous Distributed Database",
+        "main": "server.js",
+        "scripts": {
+                "start": "node server.js"
+        },
+        "dependencies": {
+                "dotenv": "^16.4.7",
+                "express": "^5.3.0",
+                "mysql2": "^3.24.6"
+        }
+}
