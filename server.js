@@ -19,42 +19,95 @@ function createExternalPool(port) {
     database: process.env.DB_NAME,
     waitForConnections: true,
     connectionLimit: 10,
-    connectTimeout: 5000,
+    connectTimeout: 4000,
     enableKeepAlive: true,
   });
 }
 
 const pools = {
-  node1: createExternalPool(process.env.NODE1_PORT), // 61258 -> hera (Central)
-  node2: createExternalPool(process.env.NODE2_PORT), // 61259 -> artemis (<= 500000)
-  node3: createExternalPool(process.env.NODE3_PORT), // 61260 -> athena (> 500000)
+  node1: createExternalPool(process.env.NODE1_PORT),
+  node2: createExternalPool(process.env.NODE2_PORT),
+  node3: createExternalPool(process.env.NODE3_PORT),
 };
 
-/**
- * Horizontal Fragmentation Criterion on source_order_id:
- * - source_order_id <= 500000 -> Node 2 (artemis :61259)
- * - source_order_id > 500000  -> Node 3 (athena :61260)
- */
-function routeOrderItem(sourceOrderId) {
-  const id = Number(sourceOrderId);
+function nowMySQL() {
+  return new Date().toISOString().slice(0, 19).replace('T', ' ');
+}
+
+function routeOrderItem(orderId) {
+  const id = Number(orderId);
   if (id <= SPLIT_ID) {
     return {
       key: 'node2',
       label: `Node 2 (artemis :${process.env.NODE2_PORT})`,
       pool: pools.node2,
-      rule: `source_order_id <= ${SPLIT_ID}`,
+      rule: `orderId <= ${SPLIT_ID}`,
     };
   }
   return {
     key: 'node3',
     label: `Node 3 (athena :${process.env.NODE3_PORT})`,
     pool: pools.node3,
-    rule: `source_order_id > ${SPLIT_ID}`,
+    rule: `orderId > ${SPLIT_ID}`,
   };
 }
 
-// 1. Cluster Health & Fragment Completeness Verification
+async function logPendingRecovery(targetNode, sqlCommand) {
+  const createdAt = nowMySQL();
+  for (const [nodeKey, pool] of Object.entries(pools)) {
+    if (nodeKey === targetNode) continue;
+    try {
+      await pool.query(
+        'INSERT INTO order_recovery_log (target_node, sql_command, status, createdAt) VALUES (?, ?, ?, ?)',
+        [targetNode, sqlCommand, 'PENDING', createdAt]
+      );
+      return true;
+    } catch {
+    }
+  }
+  return false;
+}
+
+async function processRecoveryLogs() {
+  let replayed = 0;
+  let remaining = 0;
+
+  for (const [logHostKey, logPool] of Object.entries(pools)) {
+    let pendingRows = [];
+    try {
+      const [rows] = await logPool.query(
+        "SELECT log_id, target_node, sql_command FROM order_recovery_log WHERE status = 'PENDING' ORDER BY log_id ASC"
+      );
+      pendingRows = rows;
+    } catch {
+      continue;
+    }
+
+    for (const row of pendingRows) {
+      const targetPool = pools[row.target_node];
+      if (!targetPool) continue;
+
+      try {
+        await targetPool.query(row.sql_command);
+        await logPool.query("UPDATE order_recovery_log SET status = 'DONE' WHERE log_id = ?", [row.log_id]);
+        replayed++;
+        console.log(`[RECOVERY] Replayed log #${row.log_id} onto ${row.target_node} (from ${logHostKey})`);
+      } catch {
+        remaining++;
+      }
+    }
+  }
+
+  return { replayed, remaining };
+}
+
+setInterval(() => {
+  processRecoveryLogs().catch(() => {});
+}, 5000);
+
 app.get('/api/status', async (req, res) => {
+  const recovery = await processRecoveryLogs();
+
   const meta = [
     { key: 'node1', name: 'Node 1 (hera — Central)', endpoint: `${process.env.DB_HOST}:${process.env.NODE1_PORT}` },
     { key: 'node2', name: 'Node 2 (artemis — <= 500k)', endpoint: `${process.env.DB_HOST}:${process.env.NODE2_PORT}` },
@@ -64,7 +117,7 @@ app.get('/api/status', async (req, res) => {
   const nodes = await Promise.all(
     meta.map(async (m) => {
       try {
-        const [[row]] = await pools[m.key].query('SELECT COUNT(*) AS count FROM orderitem');
+        const [[row]] = await pools[m.key].query('SELECT COUNT(*) AS count FROM order_item');
         return { ...m, status: 'ONLINE', count: row.count };
       } catch (err) {
         return { ...m, status: 'OFFLINE', count: null, error: err.message };
@@ -83,22 +136,23 @@ app.get('/api/status', async (req, res) => {
     combined,
     node1Total: n1,
     isComplete: combined !== null && combined === n1,
+    pendingRecoveryJobs: recovery.remaining,
+    justRecovered: recovery.replayed,
   });
 });
 
-// 2. Targeted Read by source_order_id (Routes to Node 2 or Node 3, fails over to Node 1)
-app.get('/api/items/:sourceOrderId', async (req, res) => {
-  const sourceOrderId = Number(req.params.sourceOrderId);
-  if (!Number.isInteger(sourceOrderId) || sourceOrderId <= 0) {
-    return res.status(400).json({ error: 'source_order_id must be a positive integer.' });
+app.get('/api/items/:orderId', async (req, res) => {
+  const orderId = Number(req.params.orderId);
+  if (!Number.isInteger(orderId) || orderId <= 0) {
+    return res.status(400).json({ error: 'orderId must be a positive integer.' });
   }
 
-  const target = routeOrderItem(sourceOrderId);
+  const target = routeOrderItem(orderId);
 
   try {
     const [rows] = await target.pool.query(
-      'SELECT order_item_id, source_order_id, order_number, quantity, sales_amount FROM orderitem WHERE source_order_id = ?',
-      [sourceOrderId]
+      'SELECT orderId, productId, quantity, createdAt, updatedAt FROM order_item WHERE orderId = ?',
+      [orderId]
     );
     return res.json({
       hostedOn: APP_LOCATION,
@@ -110,8 +164,8 @@ app.get('/api/items/:sourceOrderId', async (req, res) => {
   } catch (err) {
     try {
       const [rows] = await pools.node1.query(
-        'SELECT order_item_id, source_order_id, order_number, quantity, sales_amount FROM orderitem WHERE source_order_id = ?',
-        [sourceOrderId]
+        'SELECT orderId, productId, quantity, createdAt, updatedAt FROM order_item WHERE orderId = ?',
+        [orderId]
       );
       return res.json({
         hostedOn: APP_LOCATION,
@@ -130,15 +184,14 @@ app.get('/api/items/:sourceOrderId', async (req, res) => {
   }
 });
 
-// 3. Distributed UNION Sample Across Nodes 2 & 3
 app.get('/api/items', async (req, res) => {
   try {
     const [[r2], [r3]] = await Promise.all([
       pools.node2.query(
-        'SELECT order_item_id, source_order_id, order_number, quantity, sales_amount, "Node 2 (<=500k)" AS fragment FROM orderitem ORDER BY source_order_id ASC LIMIT 5'
+        'SELECT orderId, productId, quantity, createdAt, updatedAt, "Node 2 (<=500k)" AS fragment FROM order_item ORDER BY orderId ASC LIMIT 5'
       ),
       pools.node3.query(
-        'SELECT order_item_id, source_order_id, order_number, quantity, sales_amount, "Node 3 (>500k)" AS fragment FROM orderitem ORDER BY source_order_id ASC LIMIT 5'
+        'SELECT orderId, productId, quantity, createdAt, updatedAt, "Node 3 (>500k)" AS fragment FROM order_item ORDER BY orderId ASC LIMIT 5'
       ),
     ]);
     res.json({
@@ -151,25 +204,30 @@ app.get('/api/items', async (req, res) => {
   }
 });
 
-// 4. Replicated Insert (Writes to Central Node 1 AND matching Fragment Node)
 app.post('/api/items', async (req, res) => {
-  const { order_item_id, source_order_id, order_number, quantity, sales_amount } = req.body;
-  const itemId = Number(order_item_id);
-  const orderId = Number(source_order_id);
+  const oid = Number(req.body.orderId);
+  const pid = Number(req.body.productId);
+  const qty = req.body.quantity !== undefined && req.body.quantity !== '' ? Number(req.body.quantity) : 1;
 
-  if (!Number.isInteger(itemId) || itemId <= 0 || !Number.isInteger(orderId) || orderId <= 0) {
-    return res.status(400).json({ error: 'Valid numeric order_item_id and source_order_id are required.' });
+  if (!Number.isInteger(oid) || oid <= 0 || !Number.isInteger(pid) || pid <= 0) {
+    return res.status(400).json({ error: 'Valid numeric orderId and productId are required.' });
   }
 
+  const ts = nowMySQL();
   const rowData = {
-    order_item_id: itemId,
-    source_order_id: orderId,
-    order_number: order_number || `ORD-${orderId}`,
-    quantity: quantity !== undefined && quantity !== '' ? Number(quantity) : 1,
-    sales_amount: sales_amount !== undefined && sales_amount !== '' ? Number(sales_amount) : 0.0,
+    orderId: oid,
+    productId: pid,
+    quantity: qty,
+    createdAt: req.body.createdAt || ts,
+    updatedAt: req.body.updatedAt || ts,
   };
 
-  const target = routeOrderItem(orderId);
+  const replaySql = mysql.format(
+    'INSERT INTO order_item (orderId, productId, quantity, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE quantity = VALUES(quantity), updatedAt = VALUES(updatedAt)',
+    [rowData.orderId, rowData.productId, rowData.quantity, rowData.createdAt, rowData.updatedAt]
+  );
+
+  const target = routeOrderItem(oid);
   const status = {};
 
   for (const [k, pool] of [
@@ -177,10 +235,17 @@ app.post('/api/items', async (req, res) => {
     [target.key, target.pool],
   ]) {
     try {
-      await pool.query('INSERT INTO orderitem SET ?', [rowData]);
+      await pool.query('INSERT INTO order_item SET ?', [rowData]);
       status[k] = 'COMMITTED';
     } catch (err) {
-      status[k] = `ERROR: ${err.message}`;
+      if (err.code === 'ER_DUP_ENTRY') {
+        status[k] = `ERROR: ${err.message}`;
+      } else {
+        const logged = await logPendingRecovery(k, replaySql);
+        status[k] = logged
+          ? `LOGGED IN order_recovery_log (${err.code || err.message})`
+          : `FAILED & NO SURVIVING LOG NODE (${err.message})`;
+      }
     }
   }
 
@@ -194,13 +259,18 @@ app.post('/api/items', async (req, res) => {
   });
 });
 
-// 5. Replicated Update (Updates quantity & sales_amount on Node 1 AND matching Fragment Node)
-app.put('/api/items/:orderItemId/:sourceOrderId', async (req, res) => {
-  const itemId = Number(req.params.orderItemId);
-  const orderId = Number(req.params.sourceOrderId);
-  const { quantity, sales_amount } = req.body;
+app.put('/api/items/:orderId/:productId', async (req, res) => {
+  const oid = Number(req.params.orderId);
+  const pid = Number(req.params.productId);
+  const qty = Number(req.body.quantity);
+  const updatedAt = nowMySQL();
 
-  const target = routeOrderItem(orderId);
+  const replaySql = mysql.format(
+    'UPDATE order_item SET quantity = ?, updatedAt = ? WHERE orderId = ? AND productId = ?',
+    [qty, updatedAt, oid, pid]
+  );
+
+  const target = routeOrderItem(oid);
   const status = {};
 
   for (const [k, pool] of [
@@ -209,12 +279,15 @@ app.put('/api/items/:orderItemId/:sourceOrderId', async (req, res) => {
   ]) {
     try {
       const [r] = await pool.query(
-        'UPDATE orderitem SET quantity = ?, sales_amount = ? WHERE order_item_id = ? AND source_order_id = ?',
-        [Number(quantity), Number(sales_amount), itemId, orderId]
+        'UPDATE order_item SET quantity = ?, updatedAt = ? WHERE orderId = ? AND productId = ?',
+        [qty, updatedAt, oid, pid]
       );
       status[k] = `UPDATED (${r.affectedRows} row)`;
     } catch (err) {
-      status[k] = `ERROR: ${err.message}`;
+      const logged = await logPendingRecovery(k, replaySql);
+      status[k] = logged
+        ? `LOGGED IN order_recovery_log (${err.code || err.message})`
+        : `FAILED (${err.message})`;
     }
   }
 
@@ -226,11 +299,13 @@ app.put('/api/items/:orderItemId/:sourceOrderId', async (req, res) => {
   });
 });
 
-// 6. Replicated Delete (Deletes from Central Node 1 AND matching Fragment Node)
-app.delete('/api/items/:orderItemId/:sourceOrderId', async (req, res) => {
-  const itemId = Number(req.params.orderItemId);
-  const orderId = Number(req.params.sourceOrderId);
-  const target = routeOrderItem(orderId);
+app.delete('/api/items/:orderId/:productId', async (req, res) => {
+  const oid = Number(req.params.orderId);
+  const pid = Number(req.params.productId);
+
+  const replaySql = mysql.format('DELETE FROM order_item WHERE orderId = ? AND productId = ?', [oid, pid]);
+
+  const target = routeOrderItem(oid);
   const status = {};
 
   for (const [k, pool] of [
@@ -238,13 +313,13 @@ app.delete('/api/items/:orderItemId/:sourceOrderId', async (req, res) => {
     [target.key, target.pool],
   ]) {
     try {
-      const [r] = await pool.query(
-        'DELETE FROM orderitem WHERE order_item_id = ? AND source_order_id = ?',
-        [itemId, orderId]
-      );
+      const [r] = await pool.query('DELETE FROM order_item WHERE orderId = ? AND productId = ?', [oid, pid]);
       status[k] = `DELETED (${r.affectedRows} row)`;
     } catch (err) {
-      status[k] = `ERROR: ${err.message}`;
+      const logged = await logPendingRecovery(k, replaySql);
+      status[k] = logged
+        ? `LOGGED IN order_recovery_log (${err.code || err.message})`
+        : `FAILED (${err.message})`;
     }
   }
 
@@ -255,7 +330,21 @@ app.delete('/api/items/:orderItemId/:sourceOrderId', async (req, res) => {
   });
 });
 
+app.get('/api/recovery-logs', async (req, res) => {
+  const logs = [];
+  for (const [k, pool] of Object.entries(pools)) {
+    try {
+      const [rows] = await pool.query(
+        'SELECT log_id, target_node, sql_command, status, createdAt FROM order_recovery_log ORDER BY log_id DESC LIMIT 10'
+      );
+      logs.push(...rows.map((r) => ({ loggedOn: k, ...r })));
+    } catch {
+    }
+  }
+  res.json({ logs });
+});
+
 const PORT = Number(process.env.PORT || 3000);
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[${APP_LOCATION}] External DDB Web App running at http://localhost:${PORT}`);
+  console.log(`[${APP_LOCATION}] DDB Web App (ecomm_source.order_item) running at http://localhost:${PORT}`);
 });
