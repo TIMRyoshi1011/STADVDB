@@ -241,12 +241,12 @@ if (require.main === module) {
     process.exit(target ? 1 : 0);
   }
 
-  const createPool = (port) =>
+  const createPool = (port, password) =>
     mysql.createPool({
       host: process.env.DB_HOST,
       port: Number(port),
       user: process.env.DB_USER,
-      password: process.env.DB_PASS,
+      password: password,
       database: process.env.DB_NAME,
       waitForConnections: true,
       connectionLimit: 4,
@@ -254,9 +254,9 @@ if (require.main === module) {
     });
 
   const cliPools = {
-    node1: createPool(process.env.NODE1_PORT),
-    node2: createPool(process.env.NODE2_PORT),
-    node3: createPool(process.env.NODE3_PORT),
+    node1: createPool(process.env.NODE1_PORT, process.env.NODE1_DB_PASS),
+    node2: createPool(process.env.NODE2_PORT, process.env.NODE2_DB_PASS),
+    node3: createPool(process.env.NODE3_PORT, process.env.NODE3_DB_PASS),
   };
 
   runRecovery(cliPools, target)
