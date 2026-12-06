@@ -238,6 +238,44 @@
     tbody tr:last-child td { border-bottom: none; }
     tbody tr:hover td { background: rgba(56, 189, 248, 0.05); }
 
+    .node-actions {
+      margin-top: 12px;
+      display: flex;
+      gap: 8px;
+    }
+
+    .node-actions button {
+      height: 34px;
+      padding: 6px 12px;
+      font-size: 0.8rem;
+      width: 100%;
+    }
+
+    .sim-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .sim-grid button {
+      height: auto;
+      min-height: 44px;
+      padding: 10px 14px;
+      text-align: left;
+      white-space: normal;
+      line-height: 1.35;
+    }
+
+    .sql-cell {
+      max-width: 420px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.8rem;
+    }
+
     pre {
       background: #080d1a;
       border: 1px solid var(--border);
@@ -318,6 +356,35 @@
 
       <pre id="writeOut">Ready for replicated write test...</pre>
     </div>
+
+    <div class="card">
+      <div class="section-title">3. Global Failure &amp; Recovery Simulation</div>
+      <div class="subtitle">
+        Run concurrent transactions (3 per batch) during simulated node failure and verify automatic log replay from <code>PENDING</code> to <code>COMPLETED</code> upon recovery.
+      </div>
+
+      <div class="sim-grid">
+        <button onclick="runRecoverySim('case1_2_node2')">Case 1 &amp; 2: Node 1 Offline/Recovery via Node 2 (Concurrent INSERTs)</button>
+        <button onclick="runRecoverySim('case1_2_node3')">Case 1 &amp; 2: Node 1 Offline/Recovery via Node 3 (Concurrent INSERTs)</button>
+        <button class="secondary" onclick="runRecoverySim('case3_4_node2')">Case 3 &amp; 4: Node 2 Offline/Recovery via Node 1 (Concurrent UPDATEs)</button>
+        <button class="secondary" onclick="runRecoverySim('case3_4_node3')">Case 3 &amp; 4: Node 3 Offline/Recovery via Node 1 (Concurrent UPDATEs)</button>
+      </div>
+
+      <pre id="simOut">Click a simulation scenario above to test concurrent failure &amp; recovery...</pre>
+    </div>
+
+    <div class="card">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+        <div>
+          <div class="section-title">4. Recovery Audit Trail (<code>order_recovery_log</code>)</div>
+          <div class="subtitle">Displays recent <code>PENDING</code> and <code>COMPLETED</code> replay entries across online nodes.</div>
+        </div>
+        <button class="secondary" onclick="fetchRecoveryLogs()">Refresh Logs</button>
+      </div>
+      <div id="recoveryLogsTable">
+        <div class="subtitle" style="margin-top:12px;">Click "Refresh Logs" or "View Recovery Logs" to load audit trail entries.</div>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -336,6 +403,12 @@
             <div class="subtitle">Endpoint: <code>${n.endpoint}</code></div>
             <div class="node-count">Rows: <strong>${n.count !== null ? n.count.toLocaleString() : 'N/A'}</strong></div>
             ${n.error ? `<div style="color:var(--err-text); font-size:0.78rem; margin-top:8px;">${n.error}</div>` : ''}
+            <div class="node-actions">
+              ${n.status === 'ONLINE'
+                ? `<button class="danger" onclick="toggleNode('${n.key}', false)">Simulate Offline</button>`
+                : `<button onclick="toggleNode('${n.key}', true)">Bring Online &amp; Recover</button>`
+              }
+            </div>
           </div>
         `).join('');
 
@@ -398,9 +471,87 @@
       renderTable(data.records);
     }
 
+    function escapeHtml(value) {
+      return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    async function toggleNode(nodeKey, bringOnline) {
+      const action = bringOnline ? 'online' : 'offline';
+      const out = document.getElementById('simOut');
+      out.textContent = `${bringOnline ? 'Bringing ' + nodeKey + ' online & running recovery' : 'Simulating ' + nodeKey + ' offline'}...`;
+      try {
+        const res = await fetch(`/api/nodes/${nodeKey}/${action}`, { method: 'POST' });
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+        await refresh();
+        await fetchRecoveryLogs();
+      } catch (err) {
+        out.textContent = 'Error: ' + err.message;
+      }
+    }
+
+    async function runRecoverySim(scenario) {
+      const out = document.getElementById('simOut');
+      out.textContent = `Running recovery simulation (${scenario})...`;
+      try {
+        const res = await fetch('/api/simulate/recovery', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scenario, concurrency: 3 })
+        });
+        const data = await res.json();
+        out.textContent = JSON.stringify(data, null, 2);
+        await refresh();
+        await fetchRecoveryLogs();
+      } catch (err) {
+        out.textContent = 'Simulation error: ' + err.message;
+      }
+    }
+
     async function fetchRecoveryLogs() {
-      const res = await fetch('/api/recovery-logs');
-      document.getElementById('writeOut').textContent = JSON.stringify(await res.json(), null, 2);
+      const res = await fetch('/api/recovery-logs?limit=25');
+      const data = await res.json();
+      const container = document.getElementById('recoveryLogsTable');
+      const logs = data.logs || [];
+      if (logs.length === 0) {
+        container.innerHTML = '<div class="subtitle" style="margin-top:12px;">No recovery log records found on online nodes.</div>';
+        return;
+      }
+      container.innerHTML = `
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>log_id</th>
+                <th>Logged On</th>
+                <th>Target Node</th>
+                <th>Status</th>
+                <th>SQL Command</th>
+                <th>Created At</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${logs.map(l => {
+                const badgeCls = l.status === 'COMPLETED' ? 'online' : (l.status === 'PENDING' ? 'warn' : 'offline');
+                return `
+                  <tr>
+                    <td>${escapeHtml(l.log_id)}</td>
+                    <td><code>${escapeHtml(l.loggedOn)}</code></td>
+                    <td><code>${escapeHtml(l.target_node)}</code></td>
+                    <td><span class="badge ${badgeCls}">${escapeHtml(l.status)}</span></td>
+                    <td class="sql-cell" title="${escapeHtml(l.sql_command)}">${escapeHtml(l.sql_command)}</td>
+                    <td>${escapeHtml(l.createdAt)}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        </div>
+      `;
     }
 
     async function insertItem() {
@@ -430,6 +581,7 @@
         body: JSON.stringify(payload)
       });
       document.getElementById('writeOut').textContent = JSON.stringify(await res.json(), null, 2);
+      refresh();
     }
 
     async function deleteItem() {
@@ -441,6 +593,7 @@
     }
 
     refresh();
+    fetchRecoveryLogs();
   </script>
 </body>
 </html>

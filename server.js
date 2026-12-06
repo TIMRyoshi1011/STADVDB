@@ -2,6 +2,15 @@ require('dotenv').config();
 const express = require('express');
 const mysql = require('mysql2/promise');
 const path = require('path');
+const {
+  VALID_NODES,
+  isNodeSimulatedOffline,
+  setNodeSimulatedOffline,
+  getSimulatedNodeStates,
+  nowMySQL,
+  executeWriteWithRecovery,
+  runRecovery,
+} = require('./order_recovery');
 
 const app = express();
 app.use(express.json());
@@ -30,10 +39,6 @@ const pools = {
   node3: createExternalPool(process.env.NODE3_PORT),
 };
 
-function nowMySQL() {
-  return new Date().toISOString().slice(0, 19).replace('T', ' ');
-}
-
 function routeOrderItem(orderId) {
   const id = Number(orderId);
   if (id <= SPLIT_ID) {
@@ -52,75 +57,160 @@ function routeOrderItem(orderId) {
   };
 }
 
-async function logPendingRecovery(targetNode, sqlCommand) {
-  const createdAt = nowMySQL();
-  for (const [nodeKey, pool] of Object.entries(pools)) {
-    if (nodeKey === targetNode) continue;
+async function queryOnPool(pool, sql, params = []) {
+  const conn = await pool.getConnection();
+  try {
+    await conn.query('START TRANSACTION');
+    const [result] = await conn.query(sql, params);
+    await conn.query('COMMIT');
+    return result;
+  } catch (err) {
     try {
-      await pool.query(
-        'INSERT INTO order_recovery_log (target_node, sql_command, status, createdAt) VALUES (?, ?, ?, ?)',
-        [targetNode, sqlCommand, 'PENDING', createdAt]
-      );
-      return true;
+      await conn.query('ROLLBACK');
     } catch {
+      // Ignore rollback error
     }
+    throw err;
+  } finally {
+    conn.release();
   }
-  return false;
 }
 
-async function processRecoveryLogs() {
-  let replayed = 0;
-  let remaining = 0;
+/**
+ * Executes a replicated write across Central Node 1 and the matching fragment node.
+ * When one node is offline (simulated or real error), executes on the survivor
+ * and queues a PENDING log entry atomically via executeWriteWithRecovery.
+ */
+async function executeReplicatedWrite({ targetNodeKey, sqlCommand, params, replaySql, formatSuccess }) {
+  const n1Offline = isNodeSimulatedOffline('node1');
+  const fragOffline = isNodeSimulatedOffline(targetNodeKey);
 
-  for (const [logHostKey, logPool] of Object.entries(pools)) {
-    let pendingRows = [];
+  if (n1Offline && fragOffline) {
+    return {
+      httpStatus: 503,
+      body: {
+        error: `Both Central Node 1 and ${targetNodeKey} are offline.`,
+      },
+    };
+  }
+
+  if (n1Offline || fragOffline) {
+    const targetNode = n1Offline ? 'node1' : targetNodeKey;
+    const survivorNode = n1Offline ? targetNodeKey : 'node1';
+    const queued = await executeWriteWithRecovery({
+      pools,
+      targetNode,
+      survivorNode,
+      sqlCommand,
+      params,
+      replaySql,
+    });
+
+    return {
+      httpStatus: 207,
+      body: {
+        hostedOn: APP_LOCATION,
+        recoveryQueued: true,
+        targetNode,
+        survivorNode,
+        logId: queued.logId,
+        status: {
+          [survivorNode]: 'COMMITTED',
+          [targetNode]: queued.status,
+        },
+      },
+    };
+  }
+
+  const status = {};
+  const pairs = [
+    ['node1', pools.node1],
+    [targetNodeKey, pools[targetNodeKey]],
+  ];
+  const failures = [];
+
+  for (const [nodeKey, pool] of pairs) {
     try {
-      const [rows] = await logPool.query(
-        "SELECT log_id, target_node, sql_command FROM order_recovery_log WHERE status = 'PENDING' ORDER BY log_id ASC"
-      );
-      pendingRows = rows;
-    } catch {
-      continue;
-    }
-
-    for (const row of pendingRows) {
-      const targetPool = pools[row.target_node];
-      if (!targetPool) continue;
-
-      try {
-        await targetPool.query(row.sql_command);
-        await logPool.query("UPDATE order_recovery_log SET status = 'DONE' WHERE log_id = ?", [row.log_id]);
-        replayed++;
-        console.log(`[RECOVERY] Replayed log #${row.log_id} onto ${row.target_node} (from ${logHostKey})`);
-      } catch {
-        remaining++;
+      const result = await queryOnPool(pool, sqlCommand, params);
+      status[nodeKey] = formatSuccess(result);
+    } catch (err) {
+      if (err.code === 'ER_DUP_ENTRY') {
+        status[nodeKey] = `ERROR: ${err.message}`;
+      } else {
+        failures.push({ nodeKey, err });
       }
     }
   }
 
-  return { replayed, remaining };
+  let recoveryMeta = null;
+  if (failures.length === 1) {
+    const failed = failures[0];
+    const survivorNode = failed.nodeKey === 'node1' ? targetNodeKey : 'node1';
+    if (!status[survivorNode]?.startsWith('ERROR:')) {
+      try {
+        await queryOnPool(
+          pools[survivorNode],
+          "INSERT INTO order_recovery_log (target_node, sql_command, status, createdAt) VALUES (?, ?, 'PENDING', ?)",
+          [failed.nodeKey, replaySql, nowMySQL()]
+        );
+        status[failed.nodeKey] = 'PENDING locally queued';
+        recoveryMeta = { recoveryQueued: true, targetNode: failed.nodeKey, survivorNode };
+      } catch (logErr) {
+        status[failed.nodeKey] = `FAILED & LOG ERROR (${logErr.message})`;
+      }
+    } else {
+      status[failed.nodeKey] = `FAILED (${failed.err.message})`;
+    }
+  } else if (failures.length === 2) {
+    return {
+      httpStatus: 503,
+      body: {
+        error: 'Both Central Node 1 and target fragment node failed.',
+        details: failures.map((f) => `${f.nodeKey}: ${f.err.message}`),
+      },
+    };
+  }
+
+  const allSucceeded = failures.length === 0 && Object.values(status).every((v) => !v.startsWith('ERROR:'));
+  return {
+    httpStatus: allSucceeded ? null : 207,
+    body: {
+      hostedOn: APP_LOCATION,
+      ...(recoveryMeta || {}),
+      status,
+    },
+  };
 }
 
-setInterval(() => {
-  processRecoveryLogs().catch(() => {});
-}, 5000);
-
 app.get('/api/status', async (req, res) => {
-  const recovery = await processRecoveryLogs();
-
   const meta = [
     { key: 'node1', name: 'Node 1 (hera — Central)', endpoint: `${process.env.DB_HOST}:${process.env.NODE1_PORT}` },
     { key: 'node2', name: 'Node 2 (artemis — <= 500k)', endpoint: `${process.env.DB_HOST}:${process.env.NODE2_PORT}` },
     { key: 'node3', name: 'Node 3 (athena — > 500k)', endpoint: `${process.env.DB_HOST}:${process.env.NODE3_PORT}` },
   ];
 
+  let pendingRecoveryJobs = 0;
+
   const nodes = await Promise.all(
     meta.map(async (m) => {
+      if (isNodeSimulatedOffline(m.key)) {
+        return {
+          ...m,
+          status: 'OFFLINE',
+          simulatedOffline: true,
+          count: null,
+          error: 'Simulated node failure (offline)',
+        };
+      }
       try {
         const [[row]] = await pools[m.key].query('SELECT COUNT(*) AS count FROM order_item');
-        return { ...m, status: 'ONLINE', count: row.count };
+        const [[pendingRow]] = await pools[m.key].query(
+          "SELECT COUNT(*) AS pending FROM order_recovery_log WHERE status = 'PENDING'"
+        );
+        pendingRecoveryJobs += Number(pendingRow.pending || 0);
+        return { ...m, status: 'ONLINE', simulatedOffline: false, count: row.count };
       } catch (err) {
-        return { ...m, status: 'OFFLINE', count: null, error: err.message };
+        return { ...m, status: 'OFFLINE', simulatedOffline: false, count: null, error: err.message };
       }
     })
   );
@@ -136,8 +226,8 @@ app.get('/api/status', async (req, res) => {
     combined,
     node1Total: n1,
     isComplete: combined !== null && combined === n1,
-    pendingRecoveryJobs: recovery.remaining,
-    justRecovered: recovery.replayed,
+    pendingRecoveryJobs,
+    simulatedStates: getSimulatedNodeStates(),
   });
 });
 
@@ -150,6 +240,9 @@ app.get('/api/items/:orderId', async (req, res) => {
   const target = routeOrderItem(orderId);
 
   try {
+    if (isNodeSimulatedOffline(target.key)) {
+      throw new Error(`${target.key} is simulated OFFLINE`);
+    }
     const [rows] = await target.pool.query(
       'SELECT orderId, productId, quantity, createdAt, updatedAt FROM order_item WHERE orderId = ?',
       [orderId]
@@ -163,6 +256,9 @@ app.get('/api/items/:orderId', async (req, res) => {
     });
   } catch (err) {
     try {
+      if (isNodeSimulatedOffline('node1')) {
+        throw new Error('node1 is simulated OFFLINE');
+      }
       const [rows] = await pools.node1.query(
         'SELECT orderId, productId, quantity, createdAt, updatedAt FROM order_item WHERE orderId = ?',
         [orderId]
@@ -186,6 +282,12 @@ app.get('/api/items/:orderId', async (req, res) => {
 
 app.get('/api/items', async (req, res) => {
   try {
+    if (isNodeSimulatedOffline('node2') || isNodeSimulatedOffline('node3')) {
+      return res.status(503).json({
+        error: 'Cannot compute fragment UNION while Node 2 or Node 3 is offline.',
+        simulatedStates: getSimulatedNodeStates(),
+      });
+    }
     const [[r2], [r3]] = await Promise.all([
       pools.node2.query(
         'SELECT orderId, productId, quantity, createdAt, updatedAt, "Node 2 (<=500k)" AS fragment FROM order_item ORDER BY orderId ASC LIMIT 5'
@@ -204,13 +306,39 @@ app.get('/api/items', async (req, res) => {
   }
 });
 
+app.get('/api/nodes/:nodeKey/items/:orderId/:productId', async (req, res) => {
+  const { nodeKey } = req.params;
+  const oid = Number(req.params.orderId);
+  const pid = Number(req.params.productId);
+
+  if (!VALID_NODES.includes(nodeKey)) {
+    return res.status(400).json({ error: `Invalid nodeKey: ${nodeKey}` });
+  }
+  if (!Number.isInteger(oid) || oid <= 0 || !Number.isInteger(pid) || pid <= 0) {
+    return res.status(400).json({ error: 'Valid numeric orderId and productId are required.' });
+  }
+  if (isNodeSimulatedOffline(nodeKey)) {
+    return res.status(503).json({ error: `${nodeKey} is simulated OFFLINE` });
+  }
+
+  try {
+    const [rows] = await pools[nodeKey].query(
+      'SELECT orderId, productId, quantity, createdAt, updatedAt FROM order_item WHERE orderId = ? AND productId = ?',
+      [oid, pid]
+    );
+    return res.json({ node: nodeKey, records: rows });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/items', async (req, res) => {
   const oid = Number(req.body.orderId);
   const pid = Number(req.body.productId);
   const qty = req.body.quantity !== undefined && req.body.quantity !== '' ? Number(req.body.quantity) : 1;
 
-  if (!Number.isInteger(oid) || oid <= 0 || !Number.isInteger(pid) || pid <= 0) {
-    return res.status(400).json({ error: 'Valid numeric orderId and productId are required.' });
+  if (!Number.isInteger(oid) || oid <= 0 || !Number.isInteger(pid) || pid <= 0 || !Number.isFinite(qty)) {
+    return res.status(400).json({ error: 'Valid numeric orderId, productId, and quantity are required.' });
   }
 
   const ts = nowMySQL();
@@ -228,120 +356,323 @@ app.post('/api/items', async (req, res) => {
   );
 
   const target = routeOrderItem(oid);
-  const status = {};
+  try {
+    const result = await executeReplicatedWrite({
+      targetNodeKey: target.key,
+      sqlCommand: 'INSERT INTO order_item SET ?',
+      params: [rowData],
+      replaySql,
+      formatSuccess: () => 'COMMITTED',
+    });
 
-  for (const [k, pool] of [
-    ['node1', pools.node1],
-    [target.key, target.pool],
-  ]) {
-    try {
-      await pool.query('INSERT INTO order_item SET ?', [rowData]);
-      status[k] = 'COMMITTED';
-    } catch (err) {
-      if (err.code === 'ER_DUP_ENTRY') {
-        status[k] = `ERROR: ${err.message}`;
-      } else {
-        const logged = await logPendingRecovery(k, replaySql);
-        status[k] = logged
-          ? `LOGGED IN order_recovery_log (${err.code || err.message})`
-          : `FAILED & NO SURVIVING LOG NODE (${err.message})`;
-      }
-    }
+    res.status(result.httpStatus || 201).json({
+      ...result.body,
+      routedTo: target.label,
+      rule: target.rule,
+      inserted: rowData,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-
-  const allCommitted = status.node1 === 'COMMITTED' && status[target.key] === 'COMMITTED';
-  res.status(allCommitted ? 201 : 207).json({
-    hostedOn: APP_LOCATION,
-    routedTo: target.label,
-    rule: target.rule,
-    inserted: rowData,
-    status,
-  });
 });
 
 app.put('/api/items/:orderId/:productId', async (req, res) => {
   const oid = Number(req.params.orderId);
   const pid = Number(req.params.productId);
   const qty = Number(req.body.quantity);
-  const updatedAt = nowMySQL();
 
-  const replaySql = mysql.format(
-    'UPDATE order_item SET quantity = ?, updatedAt = ? WHERE orderId = ? AND productId = ?',
-    [qty, updatedAt, oid, pid]
-  );
-
-  const target = routeOrderItem(oid);
-  const status = {};
-
-  for (const [k, pool] of [
-    ['node1', pools.node1],
-    [target.key, target.pool],
-  ]) {
-    try {
-      const [r] = await pool.query(
-        'UPDATE order_item SET quantity = ?, updatedAt = ? WHERE orderId = ? AND productId = ?',
-        [qty, updatedAt, oid, pid]
-      );
-      status[k] = `UPDATED (${r.affectedRows} row)`;
-    } catch (err) {
-      const logged = await logPendingRecovery(k, replaySql);
-      status[k] = logged
-        ? `LOGGED IN order_recovery_log (${err.code || err.message})`
-        : `FAILED (${err.message})`;
-    }
+  if (!Number.isInteger(oid) || oid <= 0 || !Number.isInteger(pid) || pid <= 0 || !Number.isFinite(qty)) {
+    return res.status(400).json({ error: 'Valid numeric orderId, productId, and quantity are required.' });
   }
 
-  res.json({
-    hostedOn: APP_LOCATION,
-    routedTo: target.label,
-    rule: target.rule,
-    status,
-  });
+  const updatedAt = nowMySQL();
+  const sqlCommand = 'UPDATE order_item SET quantity = ?, updatedAt = ? WHERE orderId = ? AND productId = ?';
+  const params = [qty, updatedAt, oid, pid];
+  const replaySql = mysql.format(sqlCommand, params);
+
+  const target = routeOrderItem(oid);
+  try {
+    const result = await executeReplicatedWrite({
+      targetNodeKey: target.key,
+      sqlCommand,
+      params,
+      replaySql,
+      formatSuccess: (r) => `UPDATED (${r.affectedRows} row)`,
+    });
+
+    res.status(result.httpStatus || 200).json({
+      ...result.body,
+      routedTo: target.label,
+      rule: target.rule,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.delete('/api/items/:orderId/:productId', async (req, res) => {
   const oid = Number(req.params.orderId);
   const pid = Number(req.params.productId);
 
-  const replaySql = mysql.format('DELETE FROM order_item WHERE orderId = ? AND productId = ?', [oid, pid]);
-
-  const target = routeOrderItem(oid);
-  const status = {};
-
-  for (const [k, pool] of [
-    ['node1', pools.node1],
-    [target.key, target.pool],
-  ]) {
-    try {
-      const [r] = await pool.query('DELETE FROM order_item WHERE orderId = ? AND productId = ?', [oid, pid]);
-      status[k] = `DELETED (${r.affectedRows} row)`;
-    } catch (err) {
-      const logged = await logPendingRecovery(k, replaySql);
-      status[k] = logged
-        ? `LOGGED IN order_recovery_log (${err.code || err.message})`
-        : `FAILED (${err.message})`;
-    }
+  if (!Number.isInteger(oid) || oid <= 0 || !Number.isInteger(pid) || pid <= 0) {
+    return res.status(400).json({ error: 'Valid numeric orderId and productId are required.' });
   }
 
-  res.json({
-    hostedOn: APP_LOCATION,
-    routedTo: target.label,
-    status,
-  });
+  const sqlCommand = 'DELETE FROM order_item WHERE orderId = ? AND productId = ?';
+  const params = [oid, pid];
+  const replaySql = mysql.format(sqlCommand, params);
+
+  const target = routeOrderItem(oid);
+  try {
+    const result = await executeReplicatedWrite({
+      targetNodeKey: target.key,
+      sqlCommand,
+      params,
+      replaySql,
+      formatSuccess: (r) => `DELETED (${r.affectedRows} row)`,
+    });
+
+    res.status(result.httpStatus || 200).json({
+      ...result.body,
+      routedTo: target.label,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.get('/api/recovery-logs', async (req, res) => {
+  const requestedLimit = Number(req.query.limit || 25);
+  const limit = Number.isInteger(requestedLimit) && requestedLimit > 0 ? Math.min(requestedLimit, 100) : 25;
+
   const logs = [];
   for (const [k, pool] of Object.entries(pools)) {
+    if (isNodeSimulatedOffline(k)) continue;
     try {
       const [rows] = await pool.query(
-        'SELECT log_id, target_node, sql_command, status, createdAt FROM order_recovery_log ORDER BY log_id DESC LIMIT 10'
+        'SELECT log_id, target_node, sql_command, status, createdAt FROM order_recovery_log ORDER BY log_id DESC LIMIT ?',
+        [limit]
       );
       logs.push(...rows.map((r) => ({ loggedOn: k, ...r })));
     } catch {
+      // Skip unreachable node
     }
   }
-  res.json({ logs });
+
+  logs.sort((a, b) => {
+    const timeDiff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    return timeDiff !== 0 ? timeDiff : b.log_id - a.log_id;
+  });
+
+  res.json({
+    logs: logs.slice(0, limit),
+    simulatedStates: getSimulatedNodeStates(),
+  });
+});
+
+app.delete('/api/recovery-logs/:nodeKey/:logId', async (req, res) => {
+  const { nodeKey } = req.params;
+  const logId = Number(req.params.logId);
+
+  if (!VALID_NODES.includes(nodeKey)) {
+    return res.status(400).json({ error: `Invalid nodeKey: ${nodeKey}` });
+  }
+  if (!Number.isInteger(logId) || logId <= 0) {
+    return res.status(400).json({ error: 'Valid numeric logId is required.' });
+  }
+  if (isNodeSimulatedOffline(nodeKey)) {
+    return res.status(503).json({ error: `${nodeKey} is simulated OFFLINE` });
+  }
+
+  try {
+    const result = await queryOnPool(
+      pools[nodeKey],
+      "DELETE FROM order_recovery_log WHERE log_id = ? AND status = 'COMPLETED'",
+      [logId]
+    );
+    return res.json({ node: nodeKey, logId, deletedRows: result.affectedRows ?? 0 });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/nodes/:nodeKey/offline', (req, res) => {
+  const { nodeKey } = req.params;
+  if (!VALID_NODES.includes(nodeKey)) {
+    return res.status(400).json({ error: `Invalid nodeKey: ${nodeKey}` });
+  }
+  setNodeSimulatedOffline(nodeKey, true);
+  res.json({
+    node: nodeKey,
+    status: 'OFFLINE',
+    simulatedOffline: true,
+    simulatedStates: getSimulatedNodeStates(),
+  });
+});
+
+app.post('/api/nodes/:nodeKey/online', async (req, res) => {
+  const { nodeKey } = req.params;
+  if (!VALID_NODES.includes(nodeKey)) {
+    return res.status(400).json({ error: `Invalid nodeKey: ${nodeKey}` });
+  }
+  setNodeSimulatedOffline(nodeKey, false);
+  try {
+    const recovery = await runRecovery(pools, nodeKey);
+    res.json({
+      node: nodeKey,
+      status: 'ONLINE',
+      simulatedOffline: false,
+      simulatedStates: getSimulatedNodeStates(),
+      recovery,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/simulate/recovery', async (req, res) => {
+  const scenario = req.body?.scenario;
+  const rawConc = Number(req.body?.concurrency ?? 3);
+  const concurrency = Number.isInteger(rawConc) ? Math.max(1, Math.min(rawConc, 5)) : 3;
+
+  const scenarios = {
+    case1_2_node2: { mode: 'insert', orderId: 499981, fragment: 'node2', failedNode: 'node1', survivorNode: 'node2' },
+    case1_2_node3: { mode: 'insert', orderId: 1000981, fragment: 'node3', failedNode: 'node1', survivorNode: 'node3' },
+    case3_4_node2: { mode: 'update', orderId: 499982, fragment: 'node2', failedNode: 'node2', survivorNode: 'node1' },
+    case3_4_node3: { mode: 'update', orderId: 1000982, fragment: 'node3', failedNode: 'node3', survivorNode: 'node1' },
+  };
+
+  const cfg = scenarios[scenario];
+  if (!cfg) {
+    return res.status(400).json({
+      error: 'Invalid scenario. Expected case1_2_node2, case1_2_node3, case3_4_node2, or case3_4_node3.',
+    });
+  }
+
+  const productIds = Array.from({ length: concurrency }, (_, idx) => 951 + idx);
+  const steps = [];
+  let recoveryResult = null;
+  let consistencyVerified = false;
+
+  try {
+    for (const k of VALID_NODES) setNodeSimulatedOffline(k, false);
+
+    // Pre-clean synthetic rows
+    await Promise.all(
+      productIds.flatMap((pid) => [
+        queryOnPool(pools.node1, 'DELETE FROM order_item WHERE orderId = ? AND productId = ?', [cfg.orderId, pid]),
+        queryOnPool(pools[cfg.fragment], 'DELETE FROM order_item WHERE orderId = ? AND productId = ?', [cfg.orderId, pid]),
+      ])
+    );
+
+    if (cfg.mode === 'update') {
+      const seedTs = nowMySQL();
+      await Promise.all(
+        productIds.flatMap((pid) => {
+          const row = { orderId: cfg.orderId, productId: pid, quantity: 10, createdAt: seedTs, updatedAt: seedTs };
+          return [
+            queryOnPool(pools.node1, 'INSERT INTO order_item SET ?', [row]),
+            queryOnPool(pools[cfg.fragment], 'INSERT INTO order_item SET ?', [row]),
+          ];
+        })
+      );
+      steps.push({ step: 'Seed initial rows (quantity=10)', orderId: cfg.orderId, productIds });
+    }
+
+    setNodeSimulatedOffline(cfg.failedNode, true);
+    steps.push({ step: `Simulated ${cfg.failedNode} OFFLINE`, simulatedStates: getSimulatedNodeStates() });
+
+    const queuedResults = await Promise.all(
+      productIds.map((pid, idx) => {
+        const ts = nowMySQL();
+        if (cfg.mode === 'insert') {
+          const row = { orderId: cfg.orderId, productId: pid, quantity: 10 + idx, createdAt: ts, updatedAt: ts };
+          const replaySql = mysql.format(
+            'INSERT INTO order_item (orderId, productId, quantity, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE quantity = VALUES(quantity), updatedAt = VALUES(updatedAt)',
+            [row.orderId, row.productId, row.quantity, row.createdAt, row.updatedAt]
+          );
+          return executeWriteWithRecovery({
+            pools,
+            targetNode: cfg.failedNode,
+            survivorNode: cfg.survivorNode,
+            sqlCommand: 'INSERT INTO order_item SET ?',
+            params: [row],
+            replaySql,
+          }).then((r) => ({ orderId: cfg.orderId, productId: pid, quantity: row.quantity, ...r }));
+        }
+
+        const newQty = 20 + idx * 10;
+        const sqlCommand = 'UPDATE order_item SET quantity = ?, updatedAt = ? WHERE orderId = ? AND productId = ?';
+        const params = [newQty, ts, cfg.orderId, pid];
+        return executeWriteWithRecovery({
+          pools,
+          targetNode: cfg.failedNode,
+          survivorNode: cfg.survivorNode,
+          sqlCommand,
+          params,
+          replaySql: mysql.format(sqlCommand, params),
+        }).then((r) => ({ orderId: cfg.orderId, productId: pid, quantity: newQty, ...r }));
+      })
+    );
+    steps.push({
+      step: `Executed ${concurrency} concurrent ${cfg.mode.toUpperCase()}s on ${cfg.survivorNode} with PENDING logs`,
+      queuedResults,
+    });
+
+    setNodeSimulatedOffline(cfg.failedNode, false);
+    recoveryResult = await runRecovery(pools, cfg.failedNode);
+    steps.push({ step: `Brought ${cfg.failedNode} ONLINE and ran recovery`, recovery: recoveryResult });
+
+    const [n1Rows] = await pools.node1.query(
+      'SELECT orderId, productId, quantity FROM order_item WHERE orderId = ? ORDER BY productId ASC',
+      [cfg.orderId]
+    );
+    const [fragRows] = await pools[cfg.fragment].query(
+      'SELECT orderId, productId, quantity FROM order_item WHERE orderId = ? ORDER BY productId ASC',
+      [cfg.orderId]
+    );
+
+    const logIds = queuedResults.map((q) => q.logId);
+    const [logStatuses] = await pools[cfg.survivorNode].query(
+      `SELECT log_id, target_node, status FROM order_recovery_log WHERE log_id IN (${logIds.map(() => '?').join(',')}) ORDER BY log_id ASC`,
+      logIds
+    );
+
+    consistencyVerified =
+      n1Rows.length === concurrency &&
+      fragRows.length === concurrency &&
+      n1Rows.every((r, i) => r.productId === fragRows[i].productId && r.quantity === fragRows[i].quantity) &&
+      logStatuses.every((l) => l.status === 'COMPLETED');
+
+    steps.push({
+      step: 'Verified post-recovery consistency & log COMPLETED status',
+      consistencyVerified,
+      node1Rows: n1Rows,
+      fragmentRows: fragRows,
+      logStatuses,
+    });
+
+    await Promise.all(
+      productIds.flatMap((pid) => [
+        queryOnPool(pools.node1, 'DELETE FROM order_item WHERE orderId = ? AND productId = ?', [cfg.orderId, pid]),
+        queryOnPool(pools[cfg.fragment], 'DELETE FROM order_item WHERE orderId = ? AND productId = ?', [cfg.orderId, pid]),
+      ])
+    );
+
+    res.json({
+      scenario,
+      failedNode: cfg.failedNode,
+      survivorNode: cfg.survivorNode,
+      concurrency,
+      consistencyVerified,
+      recovery: recoveryResult,
+      steps,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message, steps });
+  } finally {
+    for (const k of VALID_NODES) setNodeSimulatedOffline(k, false);
+  }
 });
 
 const PORT = Number(process.env.PORT || 3000);
