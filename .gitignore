@@ -24,3 +24,4 @@ dist-ssr
 *.sw?
 *.env
 .agents/
+test_recovery_results.md

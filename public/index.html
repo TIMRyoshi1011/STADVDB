@@ -251,22 +251,6 @@
       width: 100%;
     }
 
-    .sim-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-      gap: 10px;
-      margin-top: 14px;
-    }
-
-    .sim-grid button {
-      height: auto;
-      min-height: 44px;
-      padding: 10px 14px;
-      text-align: left;
-      white-space: normal;
-      line-height: 1.35;
-    }
-
     .sql-cell {
       max-width: 420px;
       overflow: hidden;
@@ -358,29 +342,14 @@
     </div>
 
     <div class="card">
-      <div class="section-title">3. Global Failure &amp; Recovery Simulation</div>
-      <div class="subtitle">
-        Run concurrent transactions (3 per batch) during simulated node failure and verify automatic log replay from <code>PENDING</code> to <code>COMPLETED</code> upon recovery.
-      </div>
-
-      <div class="sim-grid">
-        <button onclick="runRecoverySim('case1_2_node2')">Case 1 &amp; 2: Node 1 Offline/Recovery via Node 2 (Concurrent INSERTs)</button>
-        <button onclick="runRecoverySim('case1_2_node3')">Case 1 &amp; 2: Node 1 Offline/Recovery via Node 3 (Concurrent INSERTs)</button>
-        <button class="secondary" onclick="runRecoverySim('case3_4_node2')">Case 3 &amp; 4: Node 2 Offline/Recovery via Node 1 (Concurrent UPDATEs)</button>
-        <button class="secondary" onclick="runRecoverySim('case3_4_node3')">Case 3 &amp; 4: Node 3 Offline/Recovery via Node 1 (Concurrent UPDATEs)</button>
-      </div>
-
-      <pre id="simOut">Click a simulation scenario above to test concurrent failure &amp; recovery...</pre>
-    </div>
-
-    <div class="card">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
         <div>
-          <div class="section-title">4. Recovery Audit Trail (<code>order_recovery_log</code>)</div>
+          <div class="section-title">3. Recovery Audit Trail (<code>order_recovery_log</code>)</div>
           <div class="subtitle">Displays recent <code>PENDING</code> and <code>COMPLETED</code> replay entries across online nodes.</div>
         </div>
         <button class="secondary" onclick="fetchRecoveryLogs()">Refresh Logs</button>
       </div>
+      <pre id="recoveryOut">Toggle any node offline/online above to test failure queueing and automatic recovery...</pre>
       <div id="recoveryLogsTable">
         <div class="subtitle" style="margin-top:12px;">Click "Refresh Logs" or "View Recovery Logs" to load audit trail entries.</div>
       </div>
@@ -481,7 +450,7 @@
 
     async function toggleNode(nodeKey, bringOnline) {
       const action = bringOnline ? 'online' : 'offline';
-      const out = document.getElementById('simOut');
+      const out = document.getElementById('recoveryOut');
       out.textContent = `${bringOnline ? 'Bringing ' + nodeKey + ' online & running recovery' : 'Simulating ' + nodeKey + ' offline'}...`;
       try {
         const res = await fetch(`/api/nodes/${nodeKey}/${action}`, { method: 'POST' });
@@ -491,24 +460,6 @@
         await fetchRecoveryLogs();
       } catch (err) {
         out.textContent = 'Error: ' + err.message;
-      }
-    }
-
-    async function runRecoverySim(scenario) {
-      const out = document.getElementById('simOut');
-      out.textContent = `Running recovery simulation (${scenario})...`;
-      try {
-        const res = await fetch('/api/simulate/recovery', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ scenario, concurrency: 3 })
-        });
-        const data = await res.json();
-        out.textContent = JSON.stringify(data, null, 2);
-        await refresh();
-        await fetchRecoveryLogs();
-      } catch (err) {
-        out.textContent = 'Simulation error: ' + err.message;
       }
     }
 
@@ -567,6 +518,7 @@
       });
       document.getElementById('writeOut').textContent = JSON.stringify(await res.json(), null, 2);
       refresh();
+      fetchRecoveryLogs();
     }
 
     async function updateItem() {
@@ -582,6 +534,7 @@
       });
       document.getElementById('writeOut').textContent = JSON.stringify(await res.json(), null, 2);
       refresh();
+      fetchRecoveryLogs();
     }
 
     async function deleteItem() {
@@ -590,6 +543,7 @@
       const res = await fetch(`/api/items/${oid}/${pid}`, { method: 'DELETE' });
       document.getElementById('writeOut').textContent = JSON.stringify(await res.json(), null, 2);
       refresh();
+      fetchRecoveryLogs();
     }
 
     refresh();
