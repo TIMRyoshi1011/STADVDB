@@ -113,6 +113,7 @@
     .online { background: var(--success-bg); color: var(--success-text); border: 1px solid var(--success-border); }
     .offline { background: var(--err-bg); color: var(--err-text); border: 1px solid var(--err-border); }
     .warn { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); }
+    .info { background: rgba(56, 189, 248, 0.15); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.4); }
 
     .completeness {
       background: var(--surface);
@@ -157,21 +158,25 @@
       margin-bottom: 6px;
     }
 
-    input, button {
+    input, select, button {
       padding: 10px 14px;
       border-radius: 7px;
       font-size: 0.92rem;
       height: 42px;
     }
 
-    input {
+    input, select {
       background: var(--surface-alt);
       border: 1px solid #475569;
       color: var(--text);
       width: 100%;
     }
 
-    input:focus {
+    select {
+      padding: 10px 12px;
+    }
+
+    input:focus, select:focus {
       outline: none;
       border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.15);
@@ -281,7 +286,8 @@
           Environment: <strong id="hostBanner">Connecting...</strong> &bull; Table: <code>ecomm_source.order_item</code>
         </div>
       </div>
-      <div class="btn-group">
+      <div class="btn-group" style="align-items: center;">
+        <span class="badge info">Isolation: REPEATABLE READ (Default)</span>
         <button class="secondary" onclick="fetchRecoveryLogs()">View Recovery Logs</button>
         <button class="secondary" onclick="refresh()">Refresh Cluster Status</button>
       </div>
@@ -291,20 +297,38 @@
     <div class="completeness" id="completeness">Checking fragment completeness...</div>
 
     <div class="card">
-      <div class="section-title">1. Distributed Read & Fragment Routing</div>
+      <div class="section-title">1. Distributed Read &amp; Manual Concurrency Read</div>
       <div class="subtitle">
-        Routes <code>orderId &le; 500000</code> to <strong>Node 2 (:61259)</strong> and <code>orderId &gt; 500000</code> to <strong>Node 3 (:61260)</strong> (automatic failover to Node 1 :61258 if offline).
+        Auto mode reads from <strong>Node 1 (Central)</strong> first and fails over to <strong>Node 2 (&le; 500000)</strong> or <strong>Node 3 (&gt; 500000)</strong> if Node 1 is offline. Select a specific node + Sleep (s) across two browser tabs to manually simulate concurrent transactions.
       </div>
 
-      <div class="search-bar">
-        <div class="search-input-wrap">
-          <label for="searchId">Search by orderId</label>
-          <input type="number" id="searchId" value="1" placeholder="e.g. 1 or 750000" />
+      <div class="form-grid">
+        <div class="field">
+          <label for="searchId">orderId</label>
+          <input type="number" id="searchId" value="100" placeholder="e.g. 100 or 750000" />
         </div>
-        <div class="btn-group">
-          <button onclick="fetchItems()">Fetch OrderItems</button>
-          <button class="secondary" onclick="fetchUnion()">Sample UNION (N2 + N3)</button>
+        <div class="field">
+          <label for="readProductId">productId (optional)</label>
+          <input type="number" id="readProductId" placeholder="e.g. 3835" />
         </div>
+        <div class="field">
+          <label for="readNode">Target Node</label>
+          <select id="readNode">
+            <option value="auto">Auto (Node 1 &rarr; Fragment Failover)</option>
+            <option value="node1">Node 1 Only (hera)</option>
+            <option value="node2">Node 2 Only (artemis)</option>
+            <option value="node3">Node 3 Only (athena)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="readSleep">Sleep / Hold (s)</label>
+          <input type="number" id="readSleep" value="0" min="0" max="60" />
+        </div>
+      </div>
+
+      <div class="btn-group" style="margin-top: 14px;">
+        <button onclick="fetchItems()">Fetch OrderItems</button>
+        <button class="secondary" onclick="fetchUnion()">Sample UNION (N2 + N3)</button>
       </div>
 
       <div id="routeInfo"></div>
@@ -312,14 +336,14 @@
     </div>
 
     <div class="card">
-      <div class="section-title">2. Replicated Write Operations (Node 1 + Matching Fragment Node)</div>
+      <div class="section-title">2. Replicated Write &amp; Manual Concurrency Write</div>
       <div class="subtitle">
-        Insert, update, or delete records using composite key <code>(orderId, productId)</code>. Offline nodes are logged to <code>order_recovery_log</code> and replayed automatically upon recovery.
+        <code>Auto (Replicated)</code> writes to Node 1 + matching fragment and queues offline targets into <code>order_recovery_log</code>. Select a specific node + Sleep (s) to run a local baseline transaction on that node only (for manual concurrency testing across tabs).
       </div>
 
       <div class="form-grid">
         <div class="field">
-          <label for="inOrderId">orderId (PK & Fragment Key)</label>
+          <label for="inOrderId">orderId (PK &amp; Fragment Key)</label>
           <input type="number" id="inOrderId" value="1000001" />
         </div>
         <div class="field">
@@ -329,6 +353,19 @@
         <div class="field">
           <label for="inQty">quantity</label>
           <input type="number" id="inQty" value="3" />
+        </div>
+        <div class="field">
+          <label for="writeNode">Target Node</label>
+          <select id="writeNode">
+            <option value="auto">Auto (Node 1 + Fragment Replicated)</option>
+            <option value="node1">Node 1 Only (hera)</option>
+            <option value="node2">Node 2 Only (artemis)</option>
+            <option value="node3">Node 3 Only (athena)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="writeSleep">Sleep / Hold (s)</label>
+          <input type="number" id="writeSleep" value="0" min="0" max="60" />
         </div>
       </div>
 
@@ -415,20 +452,45 @@
 
     async function fetchItems() {
       const id = document.getElementById('searchId').value;
-      const res = await fetch('/api/items/' + id);
-      const data = await res.json();
-      if (data.error) {
-        document.getElementById('routeInfo').innerHTML = `<div class="route-pill" style="color:var(--err-text);">${data.error}</div>`;
-        document.getElementById('resultsTable').innerHTML = '';
-        return;
+      const productId = document.getElementById('readProductId').value.trim();
+      const node = document.getElementById('readNode').value;
+      const sleep = Number(document.getElementById('readSleep').value || 0);
+      const routeInfo = document.getElementById('routeInfo');
+
+      routeInfo.innerHTML = `<div class="route-pill"><span>Executing read transaction on <code>${escapeHtml(node)}</code> (sleep=${escapeHtml(sleep)}s)...</span></div>`;
+
+      const qs = new URLSearchParams({ node, sleep: String(sleep) });
+      if (productId !== '') {
+        qs.set('productId', productId);
       }
-      document.getElementById('routeInfo').innerHTML = `
-        <div class="route-pill">
-          <span>Served by: <strong>${data.routedTo}</strong></span>
-          <span>Rule: <code>${data.rule}</code></span>${data.failover ? '<span class="badge warn">FAILOVER ACTIVE</span>' : ''}
-        </div>
-      `;
-      renderTable(data.records);
+
+      try {
+        const res = await fetch(`/api/items/${encodeURIComponent(id)}?${qs.toString()}`);
+        const data = await res.json();
+        if (data.error) {
+          routeInfo.innerHTML = `<div class="route-pill" style="color:var(--err-text);">${escapeHtml(data.error)}</div>`;
+          document.getElementById('resultsTable').innerHTML = '';
+          return;
+        }
+        const tsHtml = data.timestamps
+          ? `<span>START: <code>${escapeHtml(data.timestamps.start)}</code></span>
+             <span>END: <code>${escapeHtml(data.timestamps.end)}</code></span>
+             <span>COMMIT: <code>${escapeHtml(data.timestamps.committed)}</code></span>`
+          : '';
+        routeInfo.innerHTML = `
+          <div class="route-pill">
+            <span>Served by: <strong>${escapeHtml(data.routedTo)}</strong></span>
+            <span>Rule: <code>${escapeHtml(data.rule)}</code></span>
+            <span>Isolation: <code>${escapeHtml(data.isolationLevel || 'REPEATABLE READ (Default)')}</code></span>
+            ${tsHtml}
+            ${data.failover ? '<span class="badge warn">FAILOVER ACTIVE</span>' : ''}
+          </div>
+        `;
+        renderTable(data.records);
+      } catch (err) {
+        routeInfo.innerHTML = `<div class="route-pill" style="color:var(--err-text);">Error: ${escapeHtml(err.message)}</div>`;
+        document.getElementById('resultsTable').innerHTML = '';
+      }
     }
 
     async function fetchUnion() {
@@ -505,18 +567,30 @@
       `;
     }
 
+    function getWriteOptions() {
+      return {
+        targetNode: document.getElementById('writeNode').value,
+        sleepSeconds: Number(document.getElementById('writeSleep').value || 0),
+      };
+    }
+
     async function insertItem() {
+      const { targetNode, sleepSeconds } = getWriteOptions();
+      const out = document.getElementById('writeOut');
+      out.textContent = `Executing INSERT transaction (targetNode=${targetNode}, sleep=${sleepSeconds}s)...`;
       const payload = {
         orderId: Number(document.getElementById('inOrderId').value),
         productId: Number(document.getElementById('inProductId').value),
-        quantity: Number(document.getElementById('inQty').value)
+        quantity: Number(document.getElementById('inQty').value),
+        targetNode,
+        sleepSeconds,
       };
       const res = await fetch('/api/items', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      document.getElementById('writeOut').textContent = JSON.stringify(await res.json(), null, 2);
+      out.textContent = JSON.stringify(await res.json(), null, 2);
       refresh();
       fetchRecoveryLogs();
     }
@@ -524,15 +598,20 @@
     async function updateItem() {
       const oid = Number(document.getElementById('inOrderId').value);
       const pid = Number(document.getElementById('inProductId').value);
+      const { targetNode, sleepSeconds } = getWriteOptions();
+      const out = document.getElementById('writeOut');
+      out.textContent = `Executing UPDATE transaction (targetNode=${targetNode}, sleep=${sleepSeconds}s)...`;
       const payload = {
-        quantity: Number(document.getElementById('inQty').value)
+        quantity: Number(document.getElementById('inQty').value),
+        targetNode,
+        sleepSeconds,
       };
       const res = await fetch(`/api/items/${oid}/${pid}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      document.getElementById('writeOut').textContent = JSON.stringify(await res.json(), null, 2);
+      out.textContent = JSON.stringify(await res.json(), null, 2);
       refresh();
       fetchRecoveryLogs();
     }
@@ -540,8 +619,15 @@
     async function deleteItem() {
       const oid = Number(document.getElementById('inOrderId').value);
       const pid = Number(document.getElementById('inProductId').value);
-      const res = await fetch(`/api/items/${oid}/${pid}`, { method: 'DELETE' });
-      document.getElementById('writeOut').textContent = JSON.stringify(await res.json(), null, 2);
+      const { targetNode, sleepSeconds } = getWriteOptions();
+      const out = document.getElementById('writeOut');
+      out.textContent = `Executing DELETE transaction (targetNode=${targetNode}, sleep=${sleepSeconds}s)...`;
+      const res = await fetch(`/api/items/${oid}/${pid}`, {
+        method: 'DELETE',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targetNode, sleepSeconds })
+      });
+      out.textContent = JSON.stringify(await res.json(), null, 2);
       refresh();
       fetchRecoveryLogs();
     }

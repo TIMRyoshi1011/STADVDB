@@ -57,13 +57,53 @@ function routeOrderItem(orderId) {
   };
 }
 
-async function queryOnPool(pool, sql, params = []) {
+function parseSleepSeconds(raw) {
+  if (raw === undefined || raw === null || raw === '') {
+    return { value: 0 };
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > 60) {
+    return { error: 'sleepSeconds must be a number between 0 and 60.' };
+  }
+  return { value: n };
+}
+
+function getNodeLabel(nodeKey) {
+  switch (nodeKey) {
+    case 'node1':
+      return `Node 1 (hera :${process.env.NODE1_PORT} — Central)`;
+    case 'node2':
+      return `Node 2 (artemis :${process.env.NODE2_PORT})`;
+    case 'node3':
+      return `Node 3 (athena :${process.env.NODE3_PORT})`;
+    default:
+      return nodeKey;
+  }
+}
+
+async function runTimedTransaction(pool, sql, params = [], { sleepSeconds = 0, sleepBeforeQuery = false } = {}) {
   const conn = await pool.getConnection();
   try {
     await conn.query('START TRANSACTION');
+    const [[startRow]] = await conn.query("SELECT DATE_FORMAT(NOW(6), '%Y-%m-%d %H:%i:%s.%f') AS ts");
+    if (sleepBeforeQuery && sleepSeconds > 0) {
+      await conn.query('SELECT SLEEP(?)', [sleepSeconds]);
+    }
     const [result] = await conn.query(sql, params);
+    if (!sleepBeforeQuery && sleepSeconds > 0) {
+      await conn.query('SELECT SLEEP(?)', [sleepSeconds]);
+    }
+    const [[endRow]] = await conn.query("SELECT DATE_FORMAT(NOW(6), '%Y-%m-%d %H:%i:%s.%f') AS ts");
     await conn.query('COMMIT');
-    return result;
+    const [[commitRow]] = await conn.query("SELECT DATE_FORMAT(NOW(6), '%Y-%m-%d %H:%i:%s.%f') AS ts");
+    return {
+      result,
+      timestamps: {
+        start: startRow.ts,
+        end: endRow.ts,
+        committed: commitRow.ts,
+      },
+    };
   } catch (err) {
     try {
       await conn.query('ROLLBACK');
@@ -74,6 +114,11 @@ async function queryOnPool(pool, sql, params = []) {
   } finally {
     conn.release();
   }
+}
+
+async function queryOnPool(pool, sql, params = []) {
+  const { result } = await runTimedTransaction(pool, sql, params);
+  return result;
 }
 
 /**
@@ -237,44 +282,103 @@ app.get('/api/items/:orderId', async (req, res) => {
     return res.status(400).json({ error: 'orderId must be a positive integer.' });
   }
 
-  const target = routeOrderItem(orderId);
+  const nodeParam = req.query.node !== undefined && req.query.node !== '' ? String(req.query.node) : 'auto';
+  if (nodeParam !== 'auto' && !VALID_NODES.includes(nodeParam)) {
+    return res.status(400).json({ error: `Invalid node: ${nodeParam}` });
+  }
 
-  try {
-    if (isNodeSimulatedOffline(target.key)) {
-      throw new Error(`${target.key} is simulated OFFLINE`);
+  const sleepParsed = parseSleepSeconds(req.query.sleep);
+  if (sleepParsed.error) {
+    return res.status(400).json({ error: sleepParsed.error });
+  }
+  const sleepSeconds = sleepParsed.value;
+
+  let productId = null;
+  if (req.query.productId !== undefined && req.query.productId !== '') {
+    productId = Number(req.query.productId);
+    if (!Number.isInteger(productId) || productId <= 0) {
+      return res.status(400).json({ error: 'productId must be a positive integer.' });
     }
-    const [rows] = await target.pool.query(
-      'SELECT orderId, productId, quantity, createdAt, updatedAt FROM order_item WHERE orderId = ?',
-      [orderId]
-    );
+  }
+
+  let sql = 'SELECT orderId, productId, quantity, createdAt, updatedAt FROM order_item WHERE orderId = ?';
+  const params = [orderId];
+  if (productId !== null) {
+    sql += ' AND productId = ?';
+    params.push(productId);
+  }
+
+  if (VALID_NODES.includes(nodeParam)) {
+    if (isNodeSimulatedOffline(nodeParam)) {
+      return res.status(503).json({ error: `${nodeParam} is simulated OFFLINE` });
+    }
+    try {
+      const { result, timestamps } = await runTimedTransaction(pools[nodeParam], sql, params, {
+        sleepSeconds,
+        sleepBeforeQuery: true,
+      });
+      return res.json({
+        hostedOn: APP_LOCATION,
+        mode: 'SINGLE_NODE',
+        node: nodeParam,
+        routedTo: getNodeLabel(nodeParam),
+        rule: `Direct read on ${nodeParam}`,
+        isolationLevel: 'REPEATABLE READ (Default)',
+        sleepSeconds,
+        timestamps,
+        failover: false,
+        records: result,
+      });
+    } catch (err) {
+      return res.status(503).json({ error: err.message });
+    }
+  }
+
+  const target = routeOrderItem(orderId);
+  try {
+    if (isNodeSimulatedOffline('node1')) {
+      throw new Error('node1 is simulated OFFLINE');
+    }
+    const { result, timestamps } = await runTimedTransaction(pools.node1, sql, params, {
+      sleepSeconds,
+      sleepBeforeQuery: true,
+    });
     return res.json({
       hostedOn: APP_LOCATION,
-      routedTo: target.label,
-      rule: target.rule,
+      mode: 'AUTO',
+      routedTo: getNodeLabel('node1'),
+      rule: 'Central Node (Node 1 first)',
+      isolationLevel: 'REPEATABLE READ (Default)',
+      sleepSeconds,
+      timestamps,
       failover: false,
-      records: rows,
+      records: result,
     });
   } catch (err) {
     try {
-      if (isNodeSimulatedOffline('node1')) {
-        throw new Error('node1 is simulated OFFLINE');
+      if (isNodeSimulatedOffline(target.key)) {
+        throw new Error(`${target.key} is simulated OFFLINE`);
       }
-      const [rows] = await pools.node1.query(
-        'SELECT orderId, productId, quantity, createdAt, updatedAt FROM order_item WHERE orderId = ?',
-        [orderId]
-      );
+      const { result, timestamps } = await runTimedTransaction(target.pool, sql, params, {
+        sleepSeconds,
+        sleepBeforeQuery: true,
+      });
       return res.json({
         hostedOn: APP_LOCATION,
-        routedTo: `Node 1 (hera :${process.env.NODE1_PORT} — Failover)`,
+        mode: 'AUTO',
+        routedTo: `${target.label} — Failover`,
         rule: target.rule,
+        isolationLevel: 'REPEATABLE READ (Default)',
+        sleepSeconds,
+        timestamps,
         failover: true,
-        warning: `Primary fragment offline: ${err.message}`,
-        records: rows,
+        warning: `Central Node 1 offline: ${err.message}`,
+        records: result,
       });
-    } catch (centralErr) {
+    } catch (fragErr) {
       return res.status(503).json({
-        error: 'Both target fragment node and Central Node 1 are unreachable.',
-        details: centralErr.message,
+        error: 'Both Central Node 1 and target fragment node are unreachable.',
+        details: fragErr.message,
       });
     }
   }
@@ -332,6 +436,79 @@ app.get('/api/nodes/:nodeKey/items/:orderId/:productId', async (req, res) => {
   }
 });
 
+async function handleWriteRequest({
+  req,
+  res,
+  routedTarget,
+  sqlCommand,
+  params,
+  replaySql,
+  formatSuccess,
+  autoStatus,
+  singleStatus,
+  includeRule = true,
+  extraBody = {},
+}) {
+  const rawNode = req.body?.targetNode ?? req.query?.targetNode ?? 'auto';
+  const targetNode = rawNode === '' ? 'auto' : String(rawNode);
+  if (targetNode !== 'auto' && !VALID_NODES.includes(targetNode)) {
+    return res.status(400).json({ error: `Invalid targetNode: ${targetNode}` });
+  }
+
+  const sleepParsed = parseSleepSeconds(req.body?.sleepSeconds ?? req.query?.sleepSeconds ?? 0);
+  if (sleepParsed.error) {
+    return res.status(400).json({ error: sleepParsed.error });
+  }
+  const sleepSeconds = sleepParsed.value;
+
+  if (VALID_NODES.includes(targetNode)) {
+    if (isNodeSimulatedOffline(targetNode)) {
+      return res.status(503).json({ error: `${targetNode} is simulated OFFLINE.` });
+    }
+    try {
+      const { result, timestamps } = await runTimedTransaction(pools[targetNode], sqlCommand, params, {
+        sleepSeconds,
+        sleepBeforeQuery: false,
+      });
+      return res.status(singleStatus).json({
+        hostedOn: APP_LOCATION,
+        mode: 'SINGLE_NODE',
+        targetNode,
+        routedTo: getNodeLabel(targetNode),
+        isolationLevel: 'REPEATABLE READ (Default)',
+        sleepSeconds,
+        timestamps,
+        status: {
+          [targetNode]: formatSuccess(result),
+        },
+        ...extraBody,
+      });
+    } catch (err) {
+      return res.status(500).json({ error: err.message });
+    }
+  }
+
+  try {
+    const result = await executeReplicatedWrite({
+      targetNodeKey: routedTarget.key,
+      sqlCommand,
+      params,
+      replaySql,
+      formatSuccess,
+    });
+
+    return res.status(result.httpStatus || autoStatus).json({
+      ...result.body,
+      isolationLevel: 'REPEATABLE READ (Default)',
+      routedTo: routedTarget.label,
+      ...(includeRule ? { rule: routedTarget.rule } : {}),
+      ...extraBody,
+    });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+}
+
 app.post('/api/items', async (req, res) => {
   const oid = Number(req.body.orderId);
   const pid = Number(req.body.productId);
@@ -356,24 +533,19 @@ app.post('/api/items', async (req, res) => {
   );
 
   const target = routeOrderItem(oid);
-  try {
-    const result = await executeReplicatedWrite({
-      targetNodeKey: target.key,
-      sqlCommand: 'INSERT INTO order_item SET ?',
-      params: [rowData],
-      replaySql,
-      formatSuccess: () => 'COMMITTED',
-    });
-
-    res.status(result.httpStatus || 201).json({
-      ...result.body,
-      routedTo: target.label,
-      rule: target.rule,
-      inserted: rowData,
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  return handleWriteRequest({
+    req,
+    res,
+    routedTarget: target,
+    sqlCommand: 'INSERT INTO order_item SET ?',
+    params: [rowData],
+    replaySql,
+    formatSuccess: () => 'COMMITTED',
+    autoStatus: 201,
+    singleStatus: 201,
+    includeRule: true,
+    extraBody: { inserted: rowData },
+  });
 });
 
 app.put('/api/items/:orderId/:productId', async (req, res) => {
@@ -391,23 +563,18 @@ app.put('/api/items/:orderId/:productId', async (req, res) => {
   const replaySql = mysql.format(sqlCommand, params);
 
   const target = routeOrderItem(oid);
-  try {
-    const result = await executeReplicatedWrite({
-      targetNodeKey: target.key,
-      sqlCommand,
-      params,
-      replaySql,
-      formatSuccess: (r) => `UPDATED (${r.affectedRows} row)`,
-    });
-
-    res.status(result.httpStatus || 200).json({
-      ...result.body,
-      routedTo: target.label,
-      rule: target.rule,
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  return handleWriteRequest({
+    req,
+    res,
+    routedTarget: target,
+    sqlCommand,
+    params,
+    replaySql,
+    formatSuccess: (r) => `UPDATED (${r.affectedRows} row)`,
+    autoStatus: 200,
+    singleStatus: 200,
+    includeRule: true,
+  });
 });
 
 app.delete('/api/items/:orderId/:productId', async (req, res) => {
@@ -423,22 +590,18 @@ app.delete('/api/items/:orderId/:productId', async (req, res) => {
   const replaySql = mysql.format(sqlCommand, params);
 
   const target = routeOrderItem(oid);
-  try {
-    const result = await executeReplicatedWrite({
-      targetNodeKey: target.key,
-      sqlCommand,
-      params,
-      replaySql,
-      formatSuccess: (r) => `DELETED (${r.affectedRows} row)`,
-    });
-
-    res.status(result.httpStatus || 200).json({
-      ...result.body,
-      routedTo: target.label,
-    });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  return handleWriteRequest({
+    req,
+    res,
+    routedTarget: target,
+    sqlCommand,
+    params,
+    replaySql,
+    formatSuccess: (r) => `DELETED (${r.affectedRows} row)`,
+    autoStatus: 200,
+    singleStatus: 200,
+    includeRule: false,
+  });
 });
 
 app.get('/api/recovery-logs', async (req, res) => {
