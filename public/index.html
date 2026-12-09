@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -28,7 +29,9 @@
       --warn-text: #fcd34d;
     }
 
-    * { box-sizing: border-box; }
+    * {
+      box-sizing: border-box;
+    }
 
     body {
       font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -39,7 +42,10 @@
       line-height: 1.5;
     }
 
-    .container { max-width: 1120px; margin: 0 auto; }
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
 
     header {
       background: linear-gradient(135deg, #1e293b 0%, #172033 100%);
@@ -56,8 +62,16 @@
       box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
     }
 
-    h1 { font-size: 1.35rem; font-weight: 700; margin: 0 0 4px; }
-    .subtitle { font-size: 0.86rem; color: var(--muted); }
+    h1 {
+      font-size: 1.35rem;
+      font-weight: 700;
+      margin: 0 0 4px;
+    }
+
+    .subtitle {
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
 
     code {
       background: rgba(15, 23, 42, 0.8);
@@ -84,7 +98,10 @@
       box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
     }
 
-    .node-card { margin-bottom: 0; padding: 18px 20px; }
+    .node-card {
+      margin-bottom: 0;
+      padding: 18px 20px;
+    }
 
     .node-header {
       display: flex;
@@ -94,9 +111,22 @@
       margin-bottom: 10px;
     }
 
-    .node-title { font-weight: 600; font-size: 0.98rem; }
-    .node-count { margin-top: 10px; font-size: 0.92rem; color: var(--muted); }
-    .node-count strong { color: var(--text); font-size: 1.15rem; margin-left: 4px; }
+    .node-title {
+      font-weight: 600;
+      font-size: 0.98rem;
+    }
+
+    .node-count {
+      margin-top: 10px;
+      font-size: 0.92rem;
+      color: var(--muted);
+    }
+
+    .node-count strong {
+      color: var(--text);
+      font-size: 1.15rem;
+      margin-left: 4px;
+    }
 
     .badge {
       display: inline-flex;
@@ -110,10 +140,29 @@
       white-space: nowrap;
     }
 
-    .online { background: var(--success-bg); color: var(--success-text); border: 1px solid var(--success-border); }
-    .offline { background: var(--err-bg); color: var(--err-text); border: 1px solid var(--err-border); }
-    .warn { background: var(--warn-bg); color: var(--warn-text); border: 1px solid var(--warn-border); }
-    .info { background: rgba(56, 189, 248, 0.15); color: var(--accent); border: 1px solid rgba(56, 189, 248, 0.4); }
+    .online {
+      background: var(--success-bg);
+      color: var(--success-text);
+      border: 1px solid var(--success-border);
+    }
+
+    .offline {
+      background: var(--err-bg);
+      color: var(--err-text);
+      border: 1px solid var(--err-border);
+    }
+
+    .warn {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+      border: 1px solid var(--warn-border);
+    }
+
+    .info {
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+    }
 
     .completeness {
       background: var(--surface);
@@ -129,7 +178,11 @@
       gap: 10px;
     }
 
-    .section-title { font-size: 1.05rem; font-weight: 700; margin: 0 0 4px; }
+    .section-title {
+      font-size: 1.05rem;
+      font-weight: 700;
+      margin: 0 0 4px;
+    }
 
     .search-bar {
       display: flex;
@@ -139,8 +192,15 @@
       margin-top: 16px;
     }
 
-    .search-input-wrap { flex: 1 1 260px; }
-    .btn-group { display: flex; flex-wrap: wrap; gap: 10px; }
+    .search-input-wrap {
+      flex: 1 1 260px;
+    }
+
+    .btn-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
 
     .form-grid {
       display: grid;
@@ -149,7 +209,10 @@
       margin-top: 16px;
     }
 
-    .field { display: flex; flex-direction: column; }
+    .field {
+      display: flex;
+      flex-direction: column;
+    }
 
     label {
       font-size: 0.78rem;
@@ -158,14 +221,17 @@
       margin-bottom: 6px;
     }
 
-    input, select, button {
+    input,
+    select,
+    button {
       padding: 10px 14px;
       border-radius: 7px;
       font-size: 0.92rem;
       height: 42px;
     }
 
-    input, select {
+    input,
+    select {
       background: var(--surface-alt);
       border: 1px solid #475569;
       color: var(--text);
@@ -176,7 +242,8 @@
       padding: 10px 12px;
     }
 
-    input:focus, select:focus {
+    input:focus,
+    select:focus {
       outline: none;
       border-color: var(--accent);
       box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.15);
@@ -191,11 +258,26 @@
       white-space: nowrap;
     }
 
-    button:hover { background: var(--primary-hover); }
-    button.secondary { background: #334155; border-color: #475569; }
-    button.secondary:hover { background: #475569; }
-    button.danger { background: var(--danger); }
-    button.danger:hover { background: var(--danger-hover); }
+    button:hover {
+      background: var(--primary-hover);
+    }
+
+    button.secondary {
+      background: #334155;
+      border-color: #475569;
+    }
+
+    button.secondary:hover {
+      background: #475569;
+    }
+
+    button.danger {
+      background: var(--danger);
+    }
+
+    button.danger:hover {
+      background: var(--danger-hover);
+    }
 
     .route-pill {
       display: inline-flex;
@@ -224,7 +306,8 @@
       background: var(--surface-alt);
     }
 
-    th, td {
+    th,
+    td {
       text-align: left;
       padding: 10px 14px;
       border-bottom: 1px solid var(--border);
@@ -240,8 +323,13 @@
       letter-spacing: 0.04em;
     }
 
-    tbody tr:last-child td { border-bottom: none; }
-    tbody tr:hover td { background: rgba(56, 189, 248, 0.05); }
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr:hover td {
+      background: rgba(56, 189, 248, 0.05);
+    }
 
     .node-actions {
       margin-top: 12px;
@@ -277,6 +365,7 @@
     }
   </style>
 </head>
+
 <body>
   <div class="container">
     <header>
@@ -297,9 +386,11 @@
     <div class="completeness" id="completeness">Checking fragment completeness...</div>
 
     <div class="card">
-      <div class="section-title">1. Distributed Read &amp; Manual Concurrency Read</div>
+      <div class="section-title">1. Distributed Read &amp; Concurrency Read</div>
       <div class="subtitle">
-        Auto mode reads from <strong>Node 1 (Central)</strong> first and fails over to <strong>Node 2 (&le; 500000)</strong> or <strong>Node 3 (&gt; 500000)</strong> if Node 1 is offline. Select a specific node + Sleep (s) across two browser tabs to manually simulate concurrent transactions.
+        Auto mode reads from <strong>Node 1 (Central)</strong> first and fails over to <strong>Node 2 (&le;
+          500000)</strong> or <strong>Node 3 (&gt; 500000)</strong> if Node 1 is offline. Select a specific node + Sleep
+        (s) across two browser tabs to simulate concurrent transactions.
       </div>
 
       <div class="form-grid">
@@ -336,9 +427,11 @@
     </div>
 
     <div class="card">
-      <div class="section-title">2. Replicated Write &amp; Manual Concurrency Write</div>
+      <div class="section-title">2. Replicated Write &amp; Concurrency Write</div>
       <div class="subtitle">
-        <code>Auto (Replicated)</code> writes to Node 1 + matching fragment and queues offline targets into <code>order_recovery_log</code>. Select a specific node + Sleep (s) to run a local baseline transaction on that node only (for manual concurrency testing across tabs).
+        <code>Auto (Replicated)</code> writes to Node 1 + matching fragment and queues offline targets into
+        <code>order_recovery_log</code>. Select a specific node + Sleep (s) to run a local baseline transaction on that
+        node only (for concurrency testing across tabs).
       </div>
 
       <div class="form-grid">
@@ -382,13 +475,16 @@
       <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
         <div>
           <div class="section-title">3. Recovery Audit Trail (<code>order_recovery_log</code>)</div>
-          <div class="subtitle">Displays recent <code>PENDING</code> and <code>COMPLETED</code> replay entries across online nodes.</div>
+          <div class="subtitle">Displays recent <code>PENDING</code> and <code>COMPLETED</code> replay entries across
+            online nodes.</div>
         </div>
         <button class="secondary" onclick="fetchRecoveryLogs()">Refresh Logs</button>
       </div>
-      <pre id="recoveryOut">Toggle any node offline/online above to test failure queueing and automatic recovery...</pre>
+      <pre
+        id="recoveryOut">Toggle any node offline/online above to test failure queueing and automatic recovery...</pre>
       <div id="recoveryLogsTable">
-        <div class="subtitle" style="margin-top:12px;">Click "Refresh Logs" or "View Recovery Logs" to load audit trail entries.</div>
+        <div class="subtitle" style="margin-top:12px;">Click "Refresh Logs" or "View Recovery Logs" to load audit trail
+          entries.</div>
       </div>
     </div>
   </div>
@@ -411,9 +507,9 @@
             ${n.error ? `<div style="color:var(--err-text); font-size:0.78rem; margin-top:8px;">${n.error}</div>` : ''}
             <div class="node-actions">
               ${n.status === 'ONLINE'
-                ? `<button class="danger" onclick="toggleNode('${n.key}', false)">Simulate Offline</button>`
-                : `<button onclick="toggleNode('${n.key}', true)">Bring Online &amp; Recover</button>`
-              }
+            ? `<button class="danger" onclick="toggleNode('${n.key}', false)">Simulate Offline</button>`
+            : `<button onclick="toggleNode('${n.key}', true)">Bring Online &amp; Recover</button>`
+          }
             </div>
           </div>
         `).join('');
@@ -549,8 +645,8 @@
             </thead>
             <tbody>
               ${logs.map(l => {
-                const badgeCls = l.status === 'COMPLETED' ? 'online' : (l.status === 'PENDING' ? 'warn' : 'offline');
-                return `
+        const badgeCls = l.status === 'COMPLETED' ? 'online' : (l.status === 'PENDING' ? 'warn' : 'offline');
+        return `
                   <tr>
                     <td>${escapeHtml(l.log_id)}</td>
                     <td><code>${escapeHtml(l.loggedOn)}</code></td>
@@ -560,7 +656,7 @@
                     <td>${escapeHtml(l.createdAt)}</td>
                   </tr>
                 `;
-              }).join('')}
+      }).join('')}
             </tbody>
           </table>
         </div>
@@ -636,4 +732,5 @@
     fetchRecoveryLogs();
   </script>
 </body>
+
 </html>
